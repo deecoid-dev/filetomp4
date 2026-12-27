@@ -4,6 +4,8 @@
 ![Формат](https://img.shields.io/badge/MP4-H.264%20%2F%201080p60-0A66C2)
 ![Код](https://img.shields.io/badge/ECC-Reed--Solomon-2E7D32)
 
+<img width="1094" height="685" alt="image" src="https://github.com/user-attachments/assets/e05443ff-35aa-4db9-ade6-665e19a36e9b" />
+
 **File-to-Video (F2V)** превращает любой файл в одно MP4-видео, где каждый кадр —
 это чёрно-белая сетка из пикселей (`1` — белый, `0` — чёрный), а затем
 восстанавливает исходный файл **только по этому видео**, байт в байт.
