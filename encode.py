@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from f2v_common import (
-    ARCHIVE_HEADER,
+    ArchiveStream,
     CELL_SIZE,
     DEFAULT_INTERVAL,
     F2VError,
@@ -32,7 +32,6 @@ from f2v_common import (
     VIDEO_HEIGHT,
     VIDEO_WIDTH,
     Progress,
-    build_archive,
     encode_frame,
     ensure_mp4_suffix,
     format_duration,
@@ -130,145 +129,148 @@ def encode_to_video(
     interval: float,
     verbose: bool = True,
 ) -> dict:
-    """Кодирует файл в видео. Возвращает статистику для итогового сообщения."""
+    """Кодирует файл в видео. Возвращает статистику для итогового сообщения.
+
+    Файл читается и сжимается потоково (через ArchiveStream), поэтому размер
+    исходного файла не влияет на потребление ОЗУ этим процессом.
+    """
     interval = validate_interval(interval)
     reps = interval_to_reps(interval)
     actual_interval = reps / FPS
 
-    try:
-        file_size = input_path.stat().st_size
-        raw_data = input_path.read_bytes()
-    except OSError as exc:
-        raise F2VError(f"Не удалось прочитать файл {input_path}: {exc}") from exc
-
-    archive = build_archive(raw_data, input_path.name)
-    _, _, _, compressed_size, _, _ = ARCHIVE_HEADER.unpack_from(archive, 0)
-    total_frames = max(1, math.ceil(len(archive) / FRAME_CHUNK_SIZE))
-    total_video_frames = total_frames * reps
-    duration = total_video_frames / FPS
-
-    if total_video_frames > MAX_VIDEO_FRAMES:
-        raise F2VError(
-            f"Получится слишком длинное видео: {total_video_frames} кадров "
-            f"({format_duration(duration)}) при лимите {MAX_VIDEO_FRAMES} кадров "
-            f"({format_duration(MAX_VIDEO_FRAMES / FPS)}).\n"
-            "Уменьшите интервал смены кадра или разбейте файл на части."
-        )
-
     if verbose:
         print(f"Файл: {input_path}")
-        print(f"  Размер: {human_size(file_size)}; после zlib: {human_size(compressed_size)}")
-        print(f"Видео: {output_path}")
-        print(
-            f"  {VIDEO_WIDTH}x{VIDEO_HEIGHT}, H.264/MP4, {FPS} fps; "
-            f"сетка {GRID_COLS}x{GRID_ROWS} клеток по {CELL_SIZE} px (чёрное/белое)"
-        )
-        print(
-            f"  Кадров с данными: {total_frames}; кадров видео: {total_video_frames} "
-            f"(длительность {format_duration(duration)})"
-        )
-        print(
-            f"  Интервал смены кадра: {format_number(actual_interval)} с "
-            f"({reps} кадр. видео на кадр данных)"
-        )
-        if abs(actual_interval - interval) > 1e-9:
-            print(
-                f"  Запрошено {format_number(interval, 6)} с; при 60 fps интервал "
-                f"округлён до {format_number(actual_interval, 6)} с."
-            )
-        if total_video_frames > 20_000:
-            print(
-                f"  Внимание: видео длинное ({format_duration(duration)}, "
-                f"{total_video_frames} кадров) — кодирование может занять несколько минут."
-            )
-        print()
+        print("  Сжатие zlib и SHA-256 (потоково, без загрузки файла в ОЗУ)...")
 
-    ffmpeg = get_ffmpeg_exe()
-    cmd = build_ffmpeg_command(ffmpeg, output_path, reps)
-    progress = Progress("Кодирование", enabled=verbose)
+    with ArchiveStream(input_path) as archive:
+        file_size = archive.original_size
+        compressed_size = archive.compressed_size
+        total_frames = max(1, math.ceil(archive.total_size / FRAME_CHUNK_SIZE))
+        total_video_frames = total_frames * reps
+        duration = total_video_frames / FPS
 
-    started = time.monotonic()
-    written = 0
-    stderr_text = ""
-    return_code: Optional[int] = None
-    error: Optional[BaseException] = None
-
-    with tempfile.TemporaryFile() as errfile:
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=errfile,
-                **no_window_kwargs(),
-            )
-        except OSError as exc:
+        if total_video_frames > MAX_VIDEO_FRAMES:
             raise F2VError(
-                f"Не удалось запустить ffmpeg ({ffmpeg}): {exc}"
-            ) from exc
+                f"Получится слишком длинное видео: {total_video_frames} кадров "
+                f"({format_duration(duration)}) при лимите {MAX_VIDEO_FRAMES} кадров "
+                f"({format_duration(MAX_VIDEO_FRAMES / FPS)}).\n"
+                "Уменьшите интервал смены кадра или разбейте файл на части."
+            )
 
-        try:
-            progress.update(0, total_frames, force=True)
-            for index in range(total_frames):
-                if proc.poll() is not None:
-                    raise BrokenPipeError("ffmpeg завершился раньше времени")
-                chunk = archive[index * FRAME_CHUNK_SIZE:(index + 1) * FRAME_CHUNK_SIZE]
-                raw_grid = encode_frame(index, total_frames, chunk)
-                frame = render_frame(raw_grid)
-                assert proc.stdin is not None
-                proc.stdin.write(frame)
-                written += 1
-                progress.update(written, total_frames)
-        except BrokenPipeError:
-            pass
-        except KeyboardInterrupt as exc:
-            error = exc
-        except BaseException as exc:  # noqa: BLE001 - очищаем ресурсы и выходим
-            error = exc
-        finally:
-            progress.finish()
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-            if error is not None and proc.poll() is None:
-                proc.kill()
-            return_code = proc.wait()
-            errfile.seek(0)
-            stderr_text = errfile.read().decode("utf-8", errors="replace").strip()
+        if verbose:
+            print(f"  Размер: {human_size(file_size)}; после zlib: {human_size(compressed_size)}")
+            print(f"Видео: {output_path}")
+            print(
+                f"  {VIDEO_WIDTH}x{VIDEO_HEIGHT}, H.264/MP4, {FPS} fps; "
+                f"сетка {GRID_COLS}x{GRID_ROWS} клеток по {CELL_SIZE} px (чёрное/белое)"
+            )
+            print(
+                f"  Кадров с данными: {total_frames}; кадров видео: {total_video_frames} "
+                f"(длительность {format_duration(duration)})"
+            )
+            print(
+                f"  Интервал смены кадра: {format_number(actual_interval)} с "
+                f"({reps} кадр. видео на кадр данных)"
+            )
+            if abs(actual_interval - interval) > 1e-9:
+                print(
+                    f"  Запрошено {format_number(interval, 6)} с; при 60 fps интервал "
+                    f"округлён до {format_number(actual_interval, 6)} с."
+                )
+            if total_video_frames > 20_000:
+                print(
+                    f"  Внимание: видео длинное ({format_duration(duration)}, "
+                    f"{total_video_frames} кадров) — кодирование может занять много времени."
+                )
+            print()
 
-    if isinstance(error, KeyboardInterrupt):
-        _remove_partial(output_path)
-        raise error
-    if error is not None:
-        _remove_partial(output_path)
-        if isinstance(error, F2VError):
+        ffmpeg = get_ffmpeg_exe()
+        cmd = build_ffmpeg_command(ffmpeg, output_path, reps)
+        progress = Progress("Кодирование", enabled=verbose)
+
+        started = time.monotonic()
+        written = 0
+        stderr_text = ""
+        return_code: Optional[int] = None
+        error: Optional[BaseException] = None
+
+        with tempfile.TemporaryFile() as errfile:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=errfile,
+                    **no_window_kwargs(),
+                )
+            except OSError as exc:
+                raise F2VError(
+                    f"Не удалось запустить ffmpeg ({ffmpeg}): {exc}"
+                ) from exc
+
+            try:
+                progress.update(0, total_frames, force=True)
+                for index in range(total_frames):
+                    if proc.poll() is not None:
+                        raise BrokenPipeError("ffmpeg завершился раньше времени")
+                    chunk = archive.read(FRAME_CHUNK_SIZE)
+                    raw_grid = encode_frame(index, total_frames, chunk)
+                    frame = render_frame(raw_grid)
+                    assert proc.stdin is not None
+                    proc.stdin.write(frame)
+                    written += 1
+                    progress.update(written, total_frames)
+            except BrokenPipeError:
+                pass
+            except KeyboardInterrupt as exc:
+                error = exc
+            except BaseException as exc:  # noqa: BLE001 - очищаем ресурсы и выходим
+                error = exc
+            finally:
+                progress.finish()
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                if error is not None and proc.poll() is None:
+                    proc.kill()
+                return_code = proc.wait()
+                errfile.seek(0)
+                stderr_text = errfile.read().decode("utf-8", errors="replace").strip()
+
+        if isinstance(error, KeyboardInterrupt):
+            _remove_partial(output_path)
             raise error
-        raise F2VError(f"Ошибка при кодировании: {error}") from error
+        if error is not None:
+            _remove_partial(output_path)
+            if isinstance(error, F2VError):
+                raise error
+            raise F2VError(f"Ошибка при кодировании: {error}") from error
 
-    if return_code != 0 or written != total_frames:
-        _remove_partial(output_path)
-        details = stderr_text or "без подробностей"
-        raise F2VError(
-            "ffmpeg не смог создать видео"
-            + (f" (код {return_code})" if return_code else "")
-            + f":\n{details}"
-        )
+        if return_code != 0 or written != total_frames:
+            _remove_partial(output_path)
+            details = stderr_text or "без подробностей"
+            raise F2VError(
+                "ffmpeg не смог создать видео"
+                + (f" (код {return_code})" if return_code else "")
+                + f":\n{details}"
+            )
 
-    elapsed = time.monotonic() - started
-    video_size = output_path.stat().st_size
-    stats = {
-        "input_size": file_size,
-        "compressed_size": compressed_size,
-        "video_size": video_size,
-        "frames": total_frames,
-        "video_frames": total_video_frames,
-        "reps": reps,
-        "actual_interval": actual_interval,
-        "duration": duration,
-        "elapsed": elapsed,
-    }
+        elapsed = time.monotonic() - started
+        video_size = output_path.stat().st_size
+        stats = {
+            "input_size": file_size,
+            "compressed_size": compressed_size,
+            "video_size": video_size,
+            "frames": total_frames,
+            "video_frames": total_video_frames,
+            "reps": reps,
+            "actual_interval": actual_interval,
+            "duration": duration,
+            "elapsed": elapsed,
+        }
+
     if verbose:
         print("Готово!")
         print(f"  Видео: {output_path}")

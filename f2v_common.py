@@ -26,6 +26,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 from dataclasses import dataclass
@@ -481,12 +482,17 @@ class ArchiveInfo:
     stored_size: int
 
 
-def build_archive(data: bytes, filename: str) -> bytes:
-    """Упаковывает файл и его имя в один поток байт."""
+def _archive_name_bytes(filename: str) -> bytes:
     name = filename.replace("\\", "/").split("/")[-1] or "file.bin"
     name_bytes = name.encode("utf-8", errors="replace")
     if len(name_bytes) > MAX_FILENAME_BYTES:
         raise F2VError("Слишком длинное имя файла (больше 65535 байт в UTF-8).")
+    return name_bytes
+
+
+def build_archive(data: bytes, filename: str) -> bytes:
+    """Упаковывает файл и его имя в один поток байт (целиком в памяти)."""
+    name_bytes = _archive_name_bytes(filename)
     compressed = zlib.compress(data, 9)
     digest = hashlib.sha256(data).digest()
     header = ARCHIVE_HEADER.pack(
@@ -498,6 +504,102 @@ def build_archive(data: bytes, filename: str) -> bytes:
         len(name_bytes),
     )
     return header + name_bytes + compressed
+
+
+class ArchiveStream:
+    """Потоковая упаковка файла: zlib + SHA-256 во временный файл.
+
+    Исходный файл читается блоками по 1 МиБ; в памяти не держатся ни он сам,
+    ни сжатый архив. Метод read() выдаёт готовый поток архива
+    (заголовок + имя + сжатые данные) по мере сборки кадров, поэтому расход
+    ОЗУ при кодировании не зависит от размера исходного файла.
+    """
+
+    READ_BLOCK = 1024 * 1024
+
+    def __init__(self, input_path: Path, compresslevel: int = 9) -> None:
+        self.input_path = input_path
+        self._name_bytes = _archive_name_bytes(input_path.name)
+        self.filename = self._name_bytes.decode("utf-8", errors="replace")
+
+        self._temp = tempfile.TemporaryFile()
+        self._prefix = b""
+        self._prefix_pos = 0
+        self.original_size = 0
+        self.compressed_size = 0
+        self.sha256 = ""
+        self.total_size = 0
+
+        try:
+            self._compress(compresslevel)
+            header = ARCHIVE_HEADER.pack(
+                ARCHIVE_MAGIC,
+                COMPRESSION_ZLIB,
+                self.original_size,
+                self.compressed_size,
+                bytes.fromhex(self.sha256),
+                len(self._name_bytes),
+            )
+            self._prefix = header + self._name_bytes
+            self.total_size = len(self._prefix) + self.compressed_size
+            self._temp.seek(0)
+        except BaseException:
+            self._temp.close()
+            raise
+
+    def _compress(self, level: int) -> None:
+        compressor = zlib.compressobj(level)
+        hasher = hashlib.sha256()
+        temp = self._temp
+        try:
+            with open(self.input_path, "rb") as source:
+                while True:
+                    block = source.read(self.READ_BLOCK)
+                    if not block:
+                        break
+                    hasher.update(block)
+                    self.original_size += len(block)
+                    out = compressor.compress(block)
+                    if out:
+                        temp.write(out)
+                        self.compressed_size += len(out)
+            tail = compressor.flush()
+            if tail:
+                temp.write(tail)
+                self.compressed_size += len(tail)
+        except OSError as exc:
+            raise F2VError(
+                f"Не удалось прочитать или сжать файл {self.input_path}: {exc}"
+            ) from exc
+        self.sha256 = hasher.hexdigest()
+
+    def read(self, size: int) -> bytes:
+        """Возвращает следующие size байт архива (в конце — сколько осталось)."""
+        if size < 0:
+            raise ValueError("size не может быть отрицательным")
+        parts: list[bytes] = []
+        remaining = size
+        if remaining and self._prefix_pos < len(self._prefix):
+            take = min(remaining, len(self._prefix) - self._prefix_pos)
+            parts.append(self._prefix[self._prefix_pos:self._prefix_pos + take])
+            self._prefix_pos += take
+            remaining -= take
+        while remaining > 0:
+            data = self._temp.read(remaining)
+            if not data:
+                break
+            parts.append(data)
+            remaining -= len(data)
+        return b"".join(parts)
+
+    def close(self) -> None:
+        self._temp.close()
+
+    def __enter__(self) -> "ArchiveStream":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 def parse_archive(blob: bytes) -> ArchiveInfo:
